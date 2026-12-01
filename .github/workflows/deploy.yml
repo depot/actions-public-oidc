@@ -1,0 +1,97 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      buildWith:
+        description: Build with
+        required: false
+        type: choice
+        default: depot
+        options:
+          - depot
+          - docker
+
+concurrency:
+  group: deploy-live
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  package:
+    runs-on: "${{ inputs.buildWith == 'docker' && 'ubuntu-latest-arm-16' || 'ubuntu-latest' }}"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Install node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Test
+        run: pnpm test
+
+      - name: Setup Depot CLI
+        uses: depot/setup-action@v1
+        if: inputs.buildWith != 'docker'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        if: inputs.buildWith == 'docker'
+
+      - name: Authenticate with AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::375021575472:role/github-actions
+          aws-region: us-east-1
+
+      - name: Authenticate with ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image (depot)
+        uses: depot/build-push-action@v1
+        if: inputs.buildWith != 'docker'
+        with:
+          push: true
+          provenance: false
+          platforms: linux/arm64
+          tags: 375021575472.dkr.ecr.us-east-1.amazonaws.com/actions-public-oidc:${{ github.sha }}
+
+      - name: Build and push image (docker)
+        uses: docker/build-push-action@v6
+        if: inputs.buildWith == 'docker'
+        with:
+          push: true
+          provenance: false
+          platforms: linux/arm64
+          tags: 375021575472.dkr.ecr.us-east-1.amazonaws.com/actions-public-oidc:${{ github.sha }}
+
+  deploy:
+    runs-on: ubuntu-24.04
+    needs: [package]
+    steps:
+      - name: Authenticate with AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::375021575472:role/github-actions
+          aws-region: us-east-1
+
+      - name: Deploy
+        uses: depot/deploy-action@v1
+        with:
+          services: |
+            # lambda,FUNCTION,IMAGE
+            lambda,actions-public-oidc,375021575472.dkr.ecr.us-east-1.amazonaws.com/actions-public-oidc:${{ github.sha }}
